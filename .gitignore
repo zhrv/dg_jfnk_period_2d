@@ -1,0 +1,36 @@
+# Сборочные директории
+build/
+cmake-build-*/
+out/
+dist/
+~*/
+
+# Артефакты CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+compile_commands.json
+
+# Временные файлы
+*.swp
+*.swo
+*.tmp
+
+# Исполняемые файлы (по умолчанию)
+*.out
+*.exe
+
+# Системные файлы
+.DS_Store
+Thumbs.db
+
+# Логи и отладка
+*.log
+*.pdb
+
+# IDE и редакторы
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
