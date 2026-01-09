@@ -9,8 +9,14 @@
 typedef double  real_t;
 typedef int     int_t;
 
-#define EPS             1.e-12
-#define EPS_J           1.e-6
+#define EPS_J                   1.e-5
+#define LIN_SOLVER_EPS          5.e-1
+#define NEWTON_SOLVER_EPS       1.e-2
+
+#define LIN_SOLVER_MAX_STEP         100
+#define NEWTON_SOLVER_MAX_STEP      50
+
+#define NEWTON_SOLVER_RELAX         1.e-0
 
 #define M_E             2.7182818284590452354    /* e */
 #define M_LOG2E         1.4426950408889634074    /* log_2 e */
@@ -35,15 +41,13 @@ typedef int     int_t;
 #define SQR(X) ((X)*(X))
 #define VEC_MAG(X, Y) (SQR(X)+SQR(Y))
 
-#define NORM_DBL(X) ((fabs(X) <= EPS) ? 0.0 : (X))
-
 #define F_COUNT      3
 #define FLD_COUNT    5
 #define	FILE_OUT	 1000
 #define	LOG_OUT	     100
 #define L            1.0
-#define	NX			 128
-#define	NY			 256
+#define	NX			 512
+#define	NY			 1024
 #define	NXG			 (NX+2)
 #define	NYG			 (NY+2)
 
@@ -65,7 +69,7 @@ constexpr int_t N_SIZE   =    (NXG*NYG);
 
 
 #define CFL          0.5
-#define	TAU			 1.0e-4
+#define	TAU			 1.0e-3
 
 
 // #define	GAM1    1.4
@@ -107,35 +111,16 @@ constexpr int_t N_SIZE   =    (NXG*NYG);
 
 
 
-// #define CUDA_GRID_2D
-
-#ifdef CUDA_GRID_2D
-
-#define BLOCK_SIZE      16
-
-dim3 threads(BLOCK_SIZE, BLOCK_SIZE);
-dim3 grid(NXG / threads.x + 2, NYG / threads.y + 2);
-
-#define CUDA_DEFINE_INDEXES(i, j, idx) \
-    int_t i = blockDim.x * blockIdx.x + threadIdx.x;  \
-    int_t j = blockDim.y * blockIdx.y + threadIdx.y;  \
-    int_t idx = get_idx(i, j); 
-
-#else
-
-// TODO !!!!!!
-
 #define BLOCK_SIZE      256
 
-const int_t threads = BLOCK_SIZE;
-const int_t grid = N_SIZE / threads + 2;
+const int_t THREADS = BLOCK_SIZE;
+const int_t BLOCKS = N_SIZE / THREADS + 2;
 
 #define CUDA_DEFINE_INDEXES(i, j, idx)  \
     int_t idx = blockDim.x * blockIdx.x + threadIdx.x;\
     int_t i = idx / NYG; \
     int_t j = idx % NYG; 
 
-#endif
 
 #define CUDA_LOOP(i, j, idx) if (1 <= i && i <= NX && 1 <= j && j <= NY)
 
@@ -267,14 +252,26 @@ real_t get_gam(real_t c) {
 struct data_t {
     struct {
         fields_t*  fld;
-        fields_t*  fld_dg_stash;
+        fields_t*  fld_n_a;         //!< newtonian approximation
+        fields_t*  fld_n_a_old;
         fields_t*  fld_dg_res;
         fields_t*  fld_old;
         fields_t*  fld_int;
 
+        fields_t*  fld_rhs;
+
+        fields_t*  fld_newt_delta;
+        fields_t*  fld_newt_delta_old;
+        fields_t*  fld_newt_Jdelta;
+        fields_t*  fld_newt_res;
+        fields_t*  fld_newt_Jres;
+
+
+
+
         fields_t*  fld_tmp1;
         fields_t*  fld_tmp2;
-        fields_t*  fld_tmp3;
+        fields_t*  fld_Ju_tmp;
 
         cell_t*    cells;
         cons_t*    lim_psi;
@@ -291,11 +288,13 @@ struct data_t {
         tensor_t*  tau_yl;
         tensor_t*  tau_yr;
 
-        real_t*  arr_fld;
-        real_t*  arr_fld_old;
-        real_t*  arr_fld_tmp1;
-        real_t*  arr_fld_tmp2;
-        real_t*  arr_fld_tmp3;
+        real_t*    dot_res;
+
+        // real_t*  arr_fld;
+        // real_t*  arr_fld_old;
+        // real_t*  arr_fld_tmp1;
+        // real_t*  arr_fld_tmp2;
+        // real_t*  arr_fld_tmp3;
 
 
     } d;
@@ -303,6 +302,7 @@ struct data_t {
         fields_t*  fld;
         prim_t*    prim;
         cell_t*    cells;
+        real_t*    dot_res;
     } h;
     struct {
         real_t hx, hy;
@@ -320,45 +320,52 @@ struct data_t {
     }
 
     void alloc() {
-        h.fld   = malloc_on_host<fields_t>(N_SIZE);
-        h.prim  = malloc_on_host<prim_t>(N_SIZE);
-        h.cells = malloc_on_host<cell_t>(N_SIZE);
+        h.fld           = malloc_on_host<fields_t>(N_SIZE);
+        h.prim          = malloc_on_host<prim_t>(N_SIZE);
+        h.cells         = malloc_on_host<cell_t>(N_SIZE);
+        h.dot_res       = malloc_on_host<real_t>(BLOCKS);
+
 
         d.fld           = malloc_on_device<fields_t>(N_SIZE);
         d.fld_old       = malloc_on_device<fields_t>(N_SIZE);
-        d.fld_dg_stash  = malloc_on_device<fields_t>(N_SIZE);
+        d.fld_n_a       = malloc_on_device<fields_t>(N_SIZE);
+        d.fld_n_a_old   = malloc_on_device<fields_t>(N_SIZE);
         d.fld_dg_res    = malloc_on_device<fields_t>(N_SIZE);
+
+        d.fld_rhs       = malloc_on_device<fields_t>(N_SIZE);
 
         d.fld_tmp1      = malloc_on_device<fields_t>(N_SIZE);
         d.fld_tmp2      = malloc_on_device<fields_t>(N_SIZE);
-        d.fld_tmp3      = malloc_on_device<fields_t>(N_SIZE);
+        d.fld_Ju_tmp    = malloc_on_device<fields_t>(N_SIZE);
+
+        d.fld_newt_delta        = malloc_on_device<fields_t>(N_SIZE);
+        d.fld_newt_delta_old    = malloc_on_device<fields_t>(N_SIZE);
+        d.fld_newt_Jdelta       = malloc_on_device<fields_t>(N_SIZE);
+        d.fld_newt_res          = malloc_on_device<fields_t>(N_SIZE);
+        d.fld_newt_Jres         = malloc_on_device<fields_t>(N_SIZE);
 
 
-        d.arr_fld       = (real_t*)d.fld;
-        d.arr_fld_old   = (real_t*)d.fld_old;
-        d.arr_fld_tmp1  = (real_t*)d.fld_tmp1;
-        d.arr_fld_tmp2  = (real_t*)d.fld_tmp2;
-        d.arr_fld_tmp3  = (real_t*)d.fld_tmp3;
+        d.fld_int       = malloc_on_device<fields_t>(N_SIZE);
+        d.cells         = malloc_on_device<cell_t>(N_SIZE);
 
-        d.fld_int   = malloc_on_device<fields_t>(N_SIZE);
-        d.cells     = malloc_on_device<cell_t>(N_SIZE);
+        d.flx_xl        = malloc_on_device<fields_t>(N_SIZE);
+        d.flx_xr        = malloc_on_device<fields_t>(N_SIZE);
+        d.flx_yl        = malloc_on_device<fields_t>(N_SIZE);
+        d.flx_yr        = malloc_on_device<fields_t>(N_SIZE);
 
-        d.flx_xl = malloc_on_device<fields_t>(N_SIZE);
-        d.flx_xr = malloc_on_device<fields_t>(N_SIZE);
-        d.flx_yl = malloc_on_device<fields_t>(N_SIZE);
-        d.flx_yr = malloc_on_device<fields_t>(N_SIZE);
+        d.lim_psi       = malloc_on_device<cons_t>(N_SIZE);
+        d.prim          = malloc_on_device<prim_t>(N_SIZE);
 
-        d.lim_psi = malloc_on_device<cons_t>(N_SIZE);
-        d.prim = malloc_on_device<prim_t>(N_SIZE);
+        d.tau           = malloc_on_device<tensor_t>(N_SIZE);
+        d.tau_int       = malloc_on_device<tensor_t>(N_SIZE);
+        d.tau_xl        = malloc_on_device<tensor_t>(N_SIZE);
+        d.tau_xr        = malloc_on_device<tensor_t>(N_SIZE);
+        d.tau_yl        = malloc_on_device<tensor_t>(N_SIZE);
+        d.tau_yr        = malloc_on_device<tensor_t>(N_SIZE);
 
-        d.tau = malloc_on_device<tensor_t>(N_SIZE);
-        d.tau_int = malloc_on_device<tensor_t>(N_SIZE);
-        d.tau_xl = malloc_on_device<tensor_t>(N_SIZE);
-        d.tau_xr = malloc_on_device<tensor_t>(N_SIZE);
-        d.tau_yl = malloc_on_device<tensor_t>(N_SIZE);
-        d.tau_yr = malloc_on_device<tensor_t>(N_SIZE);
-
+        d.dot_res       = malloc_on_device<real_t>(BLOCKS);
     }
+
 
     void init_g() {
         g.istep = 0;
@@ -370,24 +377,48 @@ struct data_t {
         g.hx_pow2 = g.hx * g.hx;
         g.hy_pow2 = g.hy * g.hy;
         g.nfile = 0;
+        g.tau = TAU;
     }
+
 
     void copy_prim_to_host() {
         copy_device_to_host(h.prim, d.prim, N_SIZE);
     }
 
+
     void copy_fld_to_host() {
         copy_device_to_host(h.fld, d.fld, N_SIZE);
     }
+
 
     void copy_coord_to_host() {
         copy_device_to_host(h.cells, d.cells, N_SIZE);
     }
 
+
     void copy_to_old() {
         copy_device_to_device(d.fld_old, d.fld, N_SIZE);
     }
 
+    
+    void copy_fld_to(fields_t *fld_dev) {
+        copy_device_to_device(fld_dev, d.fld, N_SIZE);
+    }
+
+    
+    void copy_fld_from(fields_t *fld_dev) {
+        copy_device_to_device(d.fld, fld_dev, N_SIZE);
+    }
+
+    
+    void copy_dg_res_to(fields_t *fld_dev) {
+        copy_device_to_device(fld_dev, d.fld_dg_res, N_SIZE);
+    }
+
+    
+    void copy_dot_res_to_host() {
+        copy_device_to_host(h.dot_res, d.dot_res, BLOCKS);
+    }
 };
 
 
@@ -552,33 +583,33 @@ void get_prim(data_t d, int_t i, int_t j, real_t x, real_t y, prim_t *prim)
     cons_to_prim(cons, prim);
 }
 
-__device__
-__host__
-void matr_inv(real_t a[F_COUNT][F_COUNT], real_t am[F_COUNT][F_COUNT])
-{
-    real_t detA = a[0][0] * a[1][1] * a[2][2] + a[1][0] * a[2][1] * a[0][2] + a[0][1] * a[1][2] * a[2][0]
-                  - a[2][0] * a[1][1] * a[0][2] - a[1][0] * a[0][1] * a[2][2] - a[0][0] * a[2][1] * a[1][2];
-    real_t m[3][3];
-    m[0][0] = a[1][1] * a[2][2] - a[2][1] * a[1][2];
-    m[0][1] = a[2][0] * a[1][2] - a[1][0] * a[2][2];
-    m[0][2] = a[1][0] * a[2][1] - a[2][0] * a[1][1];
-    m[1][0] = a[2][1] * a[0][2] - a[0][1] * a[2][2];
-    m[1][1] = a[0][0] * a[2][2] - a[2][0] * a[0][2];
-    m[1][2] = a[2][0] * a[0][1] - a[0][0] * a[2][1];
-    m[2][0] = a[0][1] * a[1][2] - a[1][1] * a[0][2];
-    m[2][1] = a[1][0] * a[0][2] - a[0][0] * a[1][2];
-    m[2][2] = a[0][0] * a[1][1] - a[1][0] * a[0][1];
+// __device__
+// __host__
+// void matr_inv(real_t a[F_COUNT][F_COUNT], real_t am[F_COUNT][F_COUNT])
+// {
+//     real_t detA = a[0][0] * a[1][1] * a[2][2] + a[1][0] * a[2][1] * a[0][2] + a[0][1] * a[1][2] * a[2][0]
+//                   - a[2][0] * a[1][1] * a[0][2] - a[1][0] * a[0][1] * a[2][2] - a[0][0] * a[2][1] * a[1][2];
+//     real_t m[3][3];
+//     m[0][0] = a[1][1] * a[2][2] - a[2][1] * a[1][2];
+//     m[0][1] = a[2][0] * a[1][2] - a[1][0] * a[2][2];
+//     m[0][2] = a[1][0] * a[2][1] - a[2][0] * a[1][1];
+//     m[1][0] = a[2][1] * a[0][2] - a[0][1] * a[2][2];
+//     m[1][1] = a[0][0] * a[2][2] - a[2][0] * a[0][2];
+//     m[1][2] = a[2][0] * a[0][1] - a[0][0] * a[2][1];
+//     m[2][0] = a[0][1] * a[1][2] - a[1][1] * a[0][2];
+//     m[2][1] = a[1][0] * a[0][2] - a[0][0] * a[1][2];
+//     m[2][2] = a[0][0] * a[1][1] - a[1][0] * a[0][1];
 
-    am[0][0] = m[0][0] / detA;
-    am[0][1] = m[1][0] / detA;
-    am[0][2] = m[2][0] / detA;
-    am[1][0] = m[0][1] / detA;
-    am[1][1] = m[1][1] / detA;
-    am[1][2] = m[2][1] / detA;
-    am[2][0] = m[0][2] / detA;
-    am[2][1] = m[1][2] / detA;
-    am[2][2] = m[2][2] / detA;
-}
+//     am[0][0] = m[0][0] / detA;
+//     am[0][1] = m[1][0] / detA;
+//     am[0][2] = m[2][0] / detA;
+//     am[1][0] = m[0][1] / detA;
+//     am[1][1] = m[1][1] / detA;
+//     am[1][2] = m[2][1] / detA;
+//     am[2][0] = m[0][2] / detA;
+//     am[2][1] = m[1][2] / detA;
+//     am[2][2] = m[2][2] / detA;
+// }
 
 
 __forceinline__
@@ -657,7 +688,6 @@ void krnl_calc_geom(data_t d)
                 }
             }
         }
-        matr_inv(c.a, c.a_inv);
     }
 }
 
@@ -673,6 +703,7 @@ void krnl_bnd_geom(data_t d) {
         copy_cell(&(d.d.cells[get_idx(i, NY+1)]), &(d.d.cells[get_idx(i, 1)]));
     }
 }
+
 
 __global__
 void krnl_initial_cond(data_t d) {
@@ -709,15 +740,16 @@ void krnl_initial_cond(data_t d) {
 __host__
 void init(data_t *d)
 {
-    krnl_calc_geom<<<grid, threads>>>(*d);
-    krnl_bnd_geom<<<grid, threads>>>(*d);
+    krnl_calc_geom<<<BLOCKS, THREADS>>>(*d);
+    krnl_bnd_geom<<<BLOCKS, THREADS>>>(*d);
     srand(1156);
     // начальные данные
-    krnl_initial_cond<<<grid, threads>>>(*d);
+    krnl_initial_cond<<<BLOCKS, THREADS>>>(*d);
     d->g.nfile = 0;
     d->g.t = 0.0;
     d->g.istep = 0;
 }
+
 
 __device__
 void matr_vect_mult(real_t a[F_COUNT][F_COUNT], real_t b[F_COUNT], real_t result[F_COUNT])
@@ -740,28 +772,32 @@ void done()
     // FREE_2D(lim_psi, cons_t,   N_SIZE);
 }
 
+
 __global__
-void krnl_zero_int(data_t d)
+void krnl_zero_fld(data_t d, fields_t *fld)
 {
     CUDA_DEFINE_INDEXES(i, j, idx); 
     CUDA_LOOP(i, j, idx) {
-        ZERO_FLD(d.d.fld_int[idx]);
+        ZERO_FLD(fld[idx]);
     }
 }
 
-__global__
-void krnl_krnl_zero_int(data_t d)
-{
-    CUDA_DEFINE_INDEXES(i, j, idx); 
-    CUDA_LOOP(i, j, idx) {
-        ZERO_TNZ(d.d.tau_int[idx]);
-    }
-}
 
 __host__
-void copy_to_old(data_t d)
+void zero_int(data_t *d)
 {
-    d.copy_to_old();
+    krnl_zero_fld<<<BLOCKS, THREADS>>>(*d, d->d.fld_int);
+#ifdef VISC
+    krnl_zero_fld<<<BLOCKS, THREADS>>>(*d, d->d.tau_int);
+#endif
+}
+
+
+
+__host__
+void copy_to_old(data_t *d)
+{
+    d->copy_to_old();
 }
 
 
@@ -845,15 +881,15 @@ void calc_flux_hllc(
 }
 
 
+#ifdef VISC
 
-
-/**
+/*!
  *  <<<<<<<<<<<<<<<   GRAD
  */
 
 
 __global__
-void fill_grad_boundary(tensor_t **tnz) {
+void krnl_fill_grad_boundary(tensor_t **tnz) {
     CUDA_DEFINE_INDEXES(i, j, idx); 
     if (i == 0 && 1 <= j && j <= NY) {
         for (int_t k = 0; k < F_COUNT; k++) {
@@ -881,7 +917,7 @@ void fill_grad_boundary(tensor_t **tnz) {
 
 
 __global__
-void calc_grad_volume_int(data_t d)
+void krnl_calc_grad_volume_int(data_t d)
 {
     CUDA_DEFINE_INDEXES(i, j, idx); 
     CUDA_LOOP(i, j, idx) {
@@ -907,7 +943,7 @@ void calc_grad_volume_int(data_t d)
 }
 
 __global__
-void calc_grad_surface_flx(data_t d)
+void krnl_calc_grad_surface_flx(data_t d)
 {
     CUDA_DEFINE_INDEXES(i, j, idx); 
 
@@ -984,7 +1020,7 @@ void calc_grad_surface_flx(data_t d)
 
 
 __global__
-void calc_grad_surface_int(data_t d)
+void krnl_calc_grad_surface_int(data_t d)
 {
     CUDA_DEFINE_INDEXES(i, j, idx); 
     CUDA_LOOP(i, j, idx)
@@ -1004,7 +1040,7 @@ void calc_grad_surface_int(data_t d)
 
 
 __global__
-void calc_grad_new_fields(data_t d)
+void krnl_calc_grad_new_fields(data_t d)
 {
     CUDA_DEFINE_INDEXES(i, j, idx); 
     CUDA_LOOP(i, j, idx) {
@@ -1017,19 +1053,18 @@ void calc_grad_new_fields(data_t d)
     }
 }
 
-/**
+/*!
  *  >>>>>>>>>>>>>>>>>>>>>>>>>>>>>   GRAD
  */
-
+#endif
 
 
 __global__
-void calc_volume_int(data_t d)
+void krnl_calc_volume_int(data_t d)
 {
     CUDA_DEFINE_INDEXES(i, j, idx); 
     CUDA_LOOP(i, j, idx) {
         prim_t prim;
-        tau_t tau;
         real_t fr, fu, fv, fe, fc, df_dx;
         real_t gr, gu, gv, ge, gc, df_dy;
         // cell_t& c = d.d.cells[idx];
@@ -1049,6 +1084,7 @@ void calc_volume_int(data_t d)
             gc = prim.r*prim.c*prim.v;
 
 #ifdef VISC
+            tau_t tau;
             get_tau(d, i, j, d.d.cells[idx].gpv[k][0], d.d.cells[idx].gpv[k][1], &tau);
             fu -= tau.xx;
             fv -= tau.xy;
@@ -1150,7 +1186,7 @@ void calc_flux_y(prim_t pl, prim_t pr, cons_t* flx)
             fld[i_dst].rc[k] = fld[i_src].rc[k];
 
 __global__
-void fill_boundary(fields_t *fld) {
+void krnl_fill_boundary(fields_t *fld) {
     CUDA_DEFINE_INDEXES(i, j, idx); 
     int_t i_dst, i_src;
     if (i == 0 && 1 <= j && j <= NY) {
@@ -1170,7 +1206,7 @@ void fill_boundary(fields_t *fld) {
 
 
 __global__
-void calc_surface_flx(data_t d)
+void krnl_calc_surface_flx(data_t d)
 {
     CUDA_DEFINE_INDEXES(i, j, idx); 
     // X direction
@@ -1183,17 +1219,17 @@ void calc_surface_flx(data_t d)
             for (int_t k = 0; k < 2; k++) {
                 prim_t pl, pr;
                 cons_t flx;
-                tau_t taul, taur;
                 real_t xl = d.d.cells[get_idx(i-1, j)].gpl[k][0]+HX;
                 real_t yl = d.d.cells[get_idx(i-1, j)].gpl[k][1];
                 real_t xr = d.d.cells[idx].gpl[k][0];
                 real_t yr = d.d.cells[idx].gpl[k][1];
                 get_prim(d, i-1, j, xl, yl, &pl);
                 get_prim(d, i,   j, xr, yr, &pr);
-                get_tau(d, i, j-1, xr, yr, &taul);
-                get_tau(d, i, j,   xr, yr, &taur);
                 calc_flux_x(pl, pr, &flx);
 #ifdef VISC
+                tau_t taul, taur;
+                get_tau(d, i, j-1, xr, yr, &taul);
+                get_tau(d, i, j,   xr, yr, &taur);
                 flx.ru -= 0.5*(taul.xx+taur.xx);
                 flx.rv -= 0.5*(taul.xy+taur.xy);
                 flx.re -= 0.5*(taul.xx*pl.u + taul.xy*pl.v + taur.xx*pr.u + taur.xy*pr.v);
@@ -1227,7 +1263,6 @@ void calc_surface_flx(data_t d)
             for (int_t k = 0; k < 2; k++) {
                 prim_t pl, pr;
                 cons_t flx;
-                tau_t taul, taur;
                 real_t xl  = d.d.cells[get_idx(i, j-1)].gpb[k][0];
                 real_t yl  = d.d.cells[get_idx(i, j-1)].gpb[k][1]+HY;
                 real_t xr  = d.d.cells[idx].gpb[k][0];
@@ -1237,6 +1272,7 @@ void calc_surface_flx(data_t d)
                 get_prim(d, i, j,   xr, yr, &pr);
                 calc_flux_y(pl, pr, &flx);
 #ifdef VISC
+                tau_t taul, taur;
                 get_tau(d, i, j-1, xr, yr, &taul);
                 get_tau(d, i, j,   xr, yr, &taur);
                 flx.ru -= 0.5*(taul.xy+taur.xy);
@@ -1265,7 +1301,7 @@ void calc_surface_flx(data_t d)
 
 
 __global__
-void calc_surface_int(data_t d)
+void krnl_calc_surface_int(data_t d)
 {
     CUDA_DEFINE_INDEXES(i, j, idx); 
     CUDA_LOOP(i, j, idx)
@@ -1291,61 +1327,34 @@ void calc_surface_int(data_t d)
 
 
 
-__global__
-void calc_new_fields(data_t d)
-{
-    CUDA_DEFINE_INDEXES(i, j, idx); 
-    CUDA_LOOP(i, j, idx) {
-        fields_t tmp;
-        fields_t& fld_i = d.d.fld_int[idx];
+// __global__
+// void krnl_calc_new_fields(data_t d)
+// {
+//     CUDA_DEFINE_INDEXES(i, j, idx); 
+//     CUDA_LOOP(i, j, idx) {
+//         fields_t tmp;
+//         fields_t& fld_i = d.d.fld_int[idx];
 
-        matr_vect_mult(d.d.cells[idx].a_inv, fld_i.ro, tmp.ro);
-        matr_vect_mult(d.d.cells[idx].a_inv, fld_i.ru, tmp.ru);
-        matr_vect_mult(d.d.cells[idx].a_inv, fld_i.rv, tmp.rv);
-        matr_vect_mult(d.d.cells[idx].a_inv, fld_i.re, tmp.re);
-        matr_vect_mult(d.d.cells[idx].a_inv, fld_i.rc, tmp.rc);
+//         matr_vect_mult(d.d.cells[idx].a_inv, fld_i.ro, tmp.ro);
+//         matr_vect_mult(d.d.cells[idx].a_inv, fld_i.ru, tmp.ru);
+//         matr_vect_mult(d.d.cells[idx].a_inv, fld_i.rv, tmp.rv);
+//         matr_vect_mult(d.d.cells[idx].a_inv, fld_i.re, tmp.re);
+//         matr_vect_mult(d.d.cells[idx].a_inv, fld_i.rc, tmp.rc);
 
-        for (int_t k = 0; k < F_COUNT; k++) {
-            d.d.fld[idx].ro[k] -= NORM_DBL(d.g.tau*tmp.ro[k]);
-            d.d.fld[idx].ru[k] -= NORM_DBL(d.g.tau*tmp.ru[k]);
-            d.d.fld[idx].rv[k] -= NORM_DBL(d.g.tau*tmp.rv[k]);
-            d.d.fld[idx].re[k] -= NORM_DBL(d.g.tau*tmp.re[k]);
-            d.d.fld[idx].rc[k] -= NORM_DBL(d.g.tau*tmp.rc[k]);
-        }
-    }
-}
-
-
-
-__global__
-void calc_dg_op_result_with_inv_a(data_t d)
-{
-    CUDA_DEFINE_INDEXES(i, j, idx); 
-    CUDA_LOOP(i, j, idx) {
-        fields_t tmp;
-        fields_t& fld_i = d.d.fld_int[idx];
-        fields_t& fld_r = d.d.fld_dg_res[idx];
-
-        matr_vect_mult(d.d.cells[idx].a_inv, fld_i.ro, tmp.ro);
-        matr_vect_mult(d.d.cells[idx].a_inv, fld_i.ru, tmp.ru);
-        matr_vect_mult(d.d.cells[idx].a_inv, fld_i.rv, tmp.rv);
-        matr_vect_mult(d.d.cells[idx].a_inv, fld_i.re, tmp.re);
-        matr_vect_mult(d.d.cells[idx].a_inv, fld_i.rc, tmp.rc);
-
-        for (int_t k = 0; k < F_COUNT; k++) {
-            fld_r.ro[k] = (d.d.fld[idx].ro[k]-d.d.fld[idx].ro[k])/d.g.tau - tmp.ro[k];
-            fld_r.ru[k] = (d.d.fld[idx].ru[k]-d.d.fld[idx].ru[k])/d.g.tau - tmp.ru[k];
-            fld_r.rv[k] = (d.d.fld[idx].rv[k]-d.d.fld[idx].rv[k])/d.g.tau - tmp.rv[k];
-            fld_r.re[k] = (d.d.fld[idx].re[k]-d.d.fld[idx].re[k])/d.g.tau - tmp.re[k];
-            fld_r.rc[k] = (d.d.fld[idx].rc[k]-d.d.fld[idx].rc[k])/d.g.tau - tmp.rc[k];
-        }
-    }
-}
+//         for (int_t k = 0; k < F_COUNT; k++) {
+//             d.d.fld[idx].ro[k] -= NORM_DBL(d.g.tau*tmp.ro[k]);
+//             d.d.fld[idx].ru[k] -= NORM_DBL(d.g.tau*tmp.ru[k]);
+//             d.d.fld[idx].rv[k] -= NORM_DBL(d.g.tau*tmp.rv[k]);
+//             d.d.fld[idx].re[k] -= NORM_DBL(d.g.tau*tmp.re[k]);
+//             d.d.fld[idx].rc[k] -= NORM_DBL(d.g.tau*tmp.rc[k]);
+//         }
+//     }
+// }
 
 
 
 __global__
-void calc_dg_op_result(data_t d)
+void krnl_calc_dg_op_result(data_t d)
 {
     CUDA_DEFINE_INDEXES(i, j, idx); 
     CUDA_LOOP(i, j, idx) {
@@ -1367,282 +1376,45 @@ void calc_dg_op_result(data_t d)
         matr_vect_mult(d.d.cells[idx].a, tmp.rc, fld_r.rc);
 
         for (int_t k = 0; k < F_COUNT; k++) {
-            fld_r.ro[k] -= fld_i.ro[k];
-            fld_r.ru[k] -= fld_i.ru[k];
-            fld_r.rv[k] -= fld_i.rv[k];
-            fld_r.re[k] -= fld_i.re[k];
-            fld_r.rc[k] -= fld_i.rc[k];
+            fld_r.ro[k] += fld_i.ro[k];
+            fld_r.ru[k] += fld_i.ru[k];
+            fld_r.rv[k] += fld_i.rv[k];
+            fld_r.re[k] += fld_i.re[k];
+            fld_r.rc[k] += fld_i.rc[k];
         }
     }
 }
 
 
 
-__global__
-void calc_limiter(data_t d)
-{
-    CUDA_DEFINE_INDEXES(i, j, idx); 
-    CUDA_LOOP(i, j, idx) {
-        d.d.lim_psi[idx].ro = 1.;
-        d.d.lim_psi[idx].ru = 1.;
-        d.d.lim_psi[idx].rv = 1.;
-        d.d.lim_psi[idx].re = 1.;
-        d.d.lim_psi[idx].rc = 1.;
-    }
-    __syncthreads();
-    CUDA_LOOP(i, j, idx) {
-        cons_t max, min, um, u, psi[16];
-        cell_t& c = d.d.cells[idx];
-        int_t neigh[8][2] = {
-                {i-1, j},
-                {i+1, j},
-                {i, j-1},
-                {i, j+1},
-                {i-1, j-1},
-                {i+1, j-1},
-                {i-1, j+1},
-                {i+1, j+1},
-        };
-        real_t corners[16][2] = {
-                {c.lo[0], c.lo[1]},
-                {c.hi[0], c.lo[1]},
-                {c.lo[0], c.hi[1]},
-                {c.hi[0], c.hi[1]},
-                {c.gpv[0][0], c.gpv[0][1]},
-                {c.gpv[1][0], c.gpv[1][1]},
-                {c.gpv[2][0], c.gpv[2][1]},
-                {c.gpv[3][0], c.gpv[3][1]},
-                {c.gpl[0][0], c.gpl[0][1]},
-                {c.gpl[1][0], c.gpl[1][1]},
-                {c.gpl[0][0]+HX, c.gpl[0][1]},
-                {c.gpl[1][0]+HX, c.gpl[1][1]},
-                {c.gpb[0][0], c.gpb[0][1]},
-                {c.gpb[1][0], c.gpb[1][1]},
-                {c.gpb[0][0], c.gpb[0][1]+HY},
-                {c.gpb[1][0], c.gpb[1][1]+HY},
-        };
-        get_cons(d, i, j, c.c[0], c.c[1], &um);
-        min = um;
-        max = um;
-        for (int_t k = 0; k < 8; k++) {
-            int_t ii = neigh[k][0];
-            int_t jj = neigh[k][1];
-            if (ii < 0 || ii >= NX || jj < 0 || jj >= NY) {
-                continue;
-            }
-            get_cons(d, ii, jj, d.d.cells[get_idx(ii, jj)].c[0], d.d.cells[get_idx(ii, jj)].c[1], &u);
-            if (max.ro < u.ro) max.ro = u.ro;
-            if (max.ru < u.ru) max.ru = u.ru;
-            if (max.rv < u.rv) max.rv = u.rv;
-            if (max.re < u.re) max.re = u.re;
-            if (max.rc < u.rc) max.rc = u.rc;
-
-            if (min.ro > u.ro) min.ro = u.ro;
-            if (min.ru > u.ru) min.ru = u.ru;
-            if (min.rv > u.rv) min.rv = u.rv;
-            if (min.re > u.re) min.re = u.re;
-            if (min.rc > u.rc) min.rc = u.rc;
-        }
-        for (int_t k = 0; k < 16; k++) {
-            get_cons(d, i, j, corners[k][0], corners[k][1], &u);
-            real_t du;
-            // RO
-            du = u.ro-um.ro;
-            if (du > 0.) {
-                psi[k].ro = MIN(1., (max.ro-um.ro)/du);
-            }
-            else if (du < 0.) {
-                psi[k].ro = MIN(1., (min.ro-um.ro)/du);
-            }
-            else {
-                psi[k].ro = 1.;
-            }
-            // RU
-            du = u.ru-um.ru;
-            if (du > 0.) {
-                psi[k].ru = MIN(1., (max.ru-um.ru)/du);
-            }
-            else if (du < 0.) {
-                psi[k].ru = MIN(1., (min.ru-um.ru)/du);
-            }
-            else {
-                psi[k].ru = 1.;
-            }
-            // RV
-            du = u.rv-um.rv;
-            if (du > 0.) {
-                psi[k].rv = MIN(1., (max.rv-um.rv)/du);
-            }
-            else if (du < 0.) {
-                psi[k].rv = MIN(1., (min.rv-um.rv)/du);
-            }
-            else {
-                psi[k].rv = 1.;
-            }
-            // RE
-            du = u.re-um.re;
-            if (du > 0.) {
-                psi[k].re = MIN(1., (max.re-um.re)/du);
-            }
-            else if (du < 0.) {
-                psi[k].re = MIN(1., (min.re-um.re)/du);
-            }
-            else {
-                psi[k].re = 1.;
-            }
-            // RC
-            du = u.rc-um.rc;
-            if (du > 0.) {
-                psi[k].rc = MIN(1., (max.rc-um.rc)/du);
-            }
-            else if (du < 0.) {
-                psi[k].rc = MIN(1., (min.rc-um.rc)/du);
-            }
-            else {
-                psi[k].rc = 1.;
-            }
-        }
-        d.d.lim_psi[idx].ro = psi[0].ro;
-        d.d.lim_psi[idx].ru = psi[0].ru;
-        d.d.lim_psi[idx].rv = psi[0].rv;
-        d.d.lim_psi[idx].re = psi[0].re;
-        d.d.lim_psi[idx].rc = psi[0].rc;
-        for (int_t k = 1; k < 16; k++) {
-            if (d.d.lim_psi[idx].ro > psi[k].ro) d.d.lim_psi[idx].ro = psi[k].ro;
-            if (d.d.lim_psi[idx].ru > psi[k].ru) d.d.lim_psi[idx].ru = psi[k].ru;
-            if (d.d.lim_psi[idx].rv > psi[k].rv) d.d.lim_psi[idx].rv = psi[k].rv;
-            if (d.d.lim_psi[idx].re > psi[k].re) d.d.lim_psi[idx].re = psi[k].re;
-            if (d.d.lim_psi[idx].rc > psi[k].rc) d.d.lim_psi[idx].rc = psi[k].rc;
-        }
-    }
-    __syncthreads();
-    CUDA_LOOP(i, j, idx) {
-        for (int_t k = 1; k < F_COUNT; k++) {
-            d.d.fld[idx].ro[k] = NORM_DBL(d.d.fld[idx].ro[k]*d.d.lim_psi[idx].ro);
-            d.d.fld[idx].ru[k] = NORM_DBL(d.d.fld[idx].ru[k]*d.d.lim_psi[idx].ru);
-            d.d.fld[idx].rv[k] = NORM_DBL(d.d.fld[idx].rv[k]*d.d.lim_psi[idx].rv);
-            d.d.fld[idx].re[k] = NORM_DBL(d.d.fld[idx].re[k]*d.d.lim_psi[idx].re);
-            d.d.fld[idx].rc[k] = NORM_DBL(d.d.fld[idx].rc[k]*d.d.lim_psi[idx].rc);
-        }
-    }
-}
-
-
-
-void calc_new_timestep(data_t *d)
-{
-    d->g.tau = TAU;
-
-    // real_t umax = 0.;
-    // for (int_t i = 0; i < NX; i++) {
-    //     for (int_t j = 0; j < NY; j++) {
-    //         prim_t prim;
-    //         cell_t& c = cells[idx];
-    //         real_t corners[17][2] = {
-    //                 {c.c[0], c.c[1]},
-    //                 {c.lo[0], c.lo[1]},
-    //                 {c.hi[0], c.lo[1]},
-    //                 {c.lo[0], c.hi[1]},
-    //                 {c.hi[0], c.hi[1]},
-    //                 {c.gpv[0][0], c.gpv[0][1]},
-    //                 {c.gpv[1][0], c.gpv[1][1]},
-    //                 {c.gpv[2][0], c.gpv[2][1]},
-    //                 {c.gpv[3][0], c.gpv[3][1]},
-    //                 {c.gpl[0][0], c.gpl[0][1]},
-    //                 {c.gpl[1][0], c.gpl[1][1]},
-    //                 {c.gpl[0][0]+HX, c.gpl[0][1]},
-    //                 {c.gpl[1][0]+HX, c.gpl[1][1]},
-    //                 {c.gpb[0][0], c.gpb[0][1]},
-    //                 {c.gpb[1][0], c.gpb[1][1]},
-    //                 {c.gpb[0][0], c.gpb[0][1]+HY},
-    //                 {c.gpb[1][0], c.gpb[1][1]+HY},
-    //         };
-    //         for (int_t k = 0; k < 17; k++) {
-    //             get_prim(i, j, corners[k][0], corners[k][1], prim);
-    //             umax = MAX(umax, MAX(fabs(prim.u), fabs(prim.v))+sqrt(GAM*prim.p/prim.r));
-    //         }
-    //     }
-    // }
-    // tau = MIN(TAU, CFL*MIN(HX, HY)/umax);
-}
-
-
-
-__global__
-void calc_rk2_last_step(data_t d)
-{
-    CUDA_DEFINE_INDEXES(i, j, idx); 
-    CUDA_LOOP(i, j, idx) {
-        for (int_t k = 0; k < F_COUNT; k++) {
-            d.d.fld[idx].ro[k] += d.d.fld_old[idx].ro[k];
-            d.d.fld[idx].ru[k] += d.d.fld_old[idx].ru[k];
-            d.d.fld[idx].rv[k] += d.d.fld_old[idx].rv[k];
-            d.d.fld[idx].re[k] += d.d.fld_old[idx].re[k];
-            d.d.fld[idx].rc[k] += d.d.fld_old[idx].rc[k];
-
-            d.d.fld[idx].ro[k] *= 0.5;
-            d.d.fld[idx].ru[k] *= 0.5;
-            d.d.fld[idx].rv[k] *= 0.5;
-            d.d.fld[idx].re[k] *= 0.5;
-            d.d.fld[idx].rc[k] *= 0.5;
-        }
-    }
-}
-
-
-
-__host__
-inline void rk_step(data_t *d) {
-    krnl_zero_int<<<grid, threads>>>(*d);
-    fill_boundary<<<grid, threads>>>(d->d.fld);
-#ifdef VISC
-    krnl_krnl_zero_int<<<grid, threads>>>(*d);
-    calc_grad_volume_int<<<grid, threads>>>(*d);
-    calc_grad_surface_flx<<<grid, threads>>>(*d);
-    calc_grad_surface_int<<<grid, threads>>>(*d);
-    calc_grad_new_fields<<<grid, threads>>>(*d);
-    fill_grad_boundary<<<grid, threads>>>(d->d.tau);
-#endif
-    calc_volume_int<<<grid, threads>>>(*d);
-    calc_surface_flx<<<grid, threads>>>(*d);
-    calc_surface_int<<<grid, threads>>>(*d);
-    calc_new_fields<<<grid, threads>>>(*d);
-}
-
-
-/**
- * 
+/*!
+ * In: d->d.fld
+ * Out: d->d.fld_dg_res
  */
 __host__
-inline void dg_operator(data_t *d, fields_t *fld_in, fields_t *fld_out) {
-    copy_device_to_device(d->d.fld_dg_stash, d->d.fld);
-    copy_device_to_device(d->d.fld, fld_in);
-    
-    krnl_zero_int<<<grid, threads>>>(*d);
-    fill_boundary<<<grid, threads>>>(d->d.fld);
+inline void calc_dg_operator(data_t *d) {
+    zero_int(d);
+    krnl_fill_boundary<<<BLOCKS, THREADS>>>(d->d.fld);
 #ifdef VISC
-    krnl_krnl_zero_int<<<grid, threads>>>(*d);
-    calc_grad_volume_int<<<grid, threads>>>(*d);
-    calc_grad_surface_flx<<<grid, threads>>>(*d);
-    calc_grad_surface_int<<<grid, threads>>>(*d);
-    calc_grad_new_fields<<<grid, threads>>>(*d);
-    fill_grad_boundary<<<grid, threads>>>(d->d.tau);
+    krnl_calc_grad_volume_int<<<BLOCKS, THREADS>>>(*d);
+    krnl_calc_grad_surface_flx<<<BLOCKS, THREADS>>>(*d);
+    krnl_calc_grad_surface_int<<<BLOCKS, THREADS>>>(*d);
+    krnl_calc_grad_new_fields<<<BLOCKS, THREADS>>>(*d);
+    krnl_fill_grad_boundary<<<BLOCKS, THREADS>>>(d->d.tau);
 #endif
-    calc_volume_int<<<grid, threads>>>(*d);
-    calc_surface_flx<<<grid, threads>>>(*d);
-    calc_surface_int<<<grid, threads>>>(*d);
-    calc_dg_op_result<<<grid, threads>>>(*d);
-    copy_device_to_device(d->d.fld, d->d.fld_dg_stash);
-    copy_device_to_device(fld_out, d->d.fld_dg_res);
+    krnl_calc_volume_int<<<BLOCKS, THREADS>>>(*d);
+    krnl_calc_surface_flx<<<BLOCKS, THREADS>>>(*d);
+    krnl_calc_surface_int<<<BLOCKS, THREADS>>>(*d);
+    krnl_calc_dg_op_result<<<BLOCKS, THREADS>>>(*d);
 }
 
 
 
-/**
+/*!
  * y := a*x+y
  */
 __global__
-void calc_axpy(data_t *d, fields_t *x, fields_t *y, real_t a = 1.0){
+void krnl_axpy(fields_t *x, fields_t *y, real_t a = 1.0){
     CUDA_DEFINE_INDEXES(i, j, idx); 
     CUDA_LOOP(i, j, idx) {
         for (int_t k = 0; k < F_COUNT; k++) {
@@ -1657,11 +1429,11 @@ void calc_axpy(data_t *d, fields_t *x, fields_t *y, real_t a = 1.0){
 
 
 
-/**
+/*!
  * fld *= a
  */
 __global__
-void calc_mult_scalar(data_t *d, fields_t *fld, real_t a) {
+void krnl_mult_scalar(fields_t *fld, real_t a) {
     CUDA_DEFINE_INDEXES(i, j, idx); 
     CUDA_LOOP(i, j, idx) {
         for (int_t k = 0; k < F_COUNT; k++) {
@@ -1677,19 +1449,24 @@ void calc_mult_scalar(data_t *d, fields_t *fld, real_t a) {
 
 
 __host__ 
-inline void calc_jac_fld(data_t *d, fields_t *fld_in, fields_t *fld_out) {
+inline void calc_Ju(data_t *d, fields_t *fld_u, fields_t *fld_out) {
     real_t epsilon = EPS_J; // TODO epsilon
-    copy_device_to_device(d->d.fld_tmp1, d->d.fld);
-    dg_operator(d, d->d.fld_tmp1, d->d.fld_tmp2);
-    calc_axpy<<<grid, threads>>>(d, fld_in, d->d.fld_tmp1, epsilon); 
-    dg_operator(d, d->d.fld_tmp1, fld_out);
-    calc_axpy<<<grid, threads>>>(d, d->d.fld_tmp2, fld_out, -1.0); 
-    calc_mult_scalar<<<grid, threads>>>(d, fld_out, 1./epsilon); 
+    d->copy_fld_to(d->d.fld_tmp1);
+    calc_dg_operator(d);
+    d->copy_dg_res_to(d->d.fld_tmp2);
+    krnl_axpy<<<BLOCKS, THREADS>>>(fld_u, d->d.fld, epsilon); 
+    calc_dg_operator(d);
+    d->copy_dg_res_to(fld_out);
+    krnl_axpy<<<BLOCKS, THREADS>>>(d->d.fld_tmp2, fld_out, -1.0); 
+    krnl_mult_scalar<<<BLOCKS, THREADS>>>(fld_out, 1./epsilon); 
+    d->copy_fld_from(d->d.fld_tmp1);
 }
 
+
+
 __global__ 
-void calc_scal_prod(data_t *d, fields_t *fld_u, fields_t *fld_v, real_t *result) {
-	__shared__ real_t cache[threads];
+void krnl_dot_prod_part(fields_t *fld_u, fields_t *fld_v, real_t *result) {
+	__shared__ real_t cache[THREADS];
 	int tid = threadIdx.x + blockIdx.x * blockDim.x;
 	int cacheIndex = threadIdx.x;
 	
@@ -1708,7 +1485,7 @@ void calc_scal_prod(data_t *d, fields_t *fld_u, fields_t *fld_v, real_t *result)
 	// set the cache values
 	cache[cacheIndex] = temp;
 	
-	// synchronize threads in this block
+	// synchronize THREADS in this block
 	__syncthreads();
 	
 	// for reductions, threadsPerBlock must be a power of 2
@@ -1725,20 +1502,84 @@ void calc_scal_prod(data_t *d, fields_t *fld_u, fields_t *fld_v, real_t *result)
 		result[blockIdx.x] = cache[0];
  }
 
+ 
 
+__host__
+real_t get_dot_prod(data_t *d, fields_t *fld_u, fields_t *fld_v) {
+    krnl_dot_prod_part<<<BLOCKS, THREADS>>>(fld_u, fld_v, d->d.dot_res);
+    d->copy_dot_res_to_host();
+    real_t res = 0.0;
+    for (int_t i = 0; i < BLOCKS; i++) {
+        res += d->h.dot_res[i];
+    }
+    return res;
+}
+
+
+
+void calc_rhs(data_t *d) {
+    calc_dg_operator(d);
+    d->copy_dg_res_to(d->d.fld_rhs);
+    krnl_mult_scalar<<<BLOCKS, THREADS>>>(d->d.fld_rhs, -1.0);
+    krnl_fill_boundary<<<BLOCKS, THREADS>>>(d->d.fld_rhs);
+}
+
+
+
+void calc_newt_delta(data_t *d) {
+    real_t rhs_norm = sqrt(get_dot_prod(d, d->d.fld_rhs, d->d.fld_rhs));
+    bool km_stop = false;
+    int_t km_step = 0;
+    while (!km_stop) {
+        copy_device_to_device(d->d.fld_newt_delta_old, d->d.fld_newt_delta);
+        calc_Ju(d, d->d.fld_newt_delta, d->d.fld_newt_res);
+        krnl_axpy<<<BLOCKS, THREADS>>>(d->d.fld_rhs, d->d.fld_newt_res, -1.0);
+        calc_Ju(d, d->d.fld_newt_res, d->d.fld_newt_Jres);
+        real_t Jrr  = get_dot_prod(d, d->d.fld_newt_Jres, d->d.fld_newt_res);
+        real_t JrJr = get_dot_prod(d, d->d.fld_newt_Jres, d->d.fld_newt_Jres);
+        real_t tau_k = -Jrr/JrJr;
+        krnl_axpy<<<BLOCKS, THREADS>>>(d->d.fld_newt_res, d->d.fld_newt_delta, tau_k);
+        
+        krnl_axpy<<<BLOCKS, THREADS>>>(d->d.fld_newt_delta, d->d.fld_newt_delta_old, -1.0);
+        real_t km_err2 = get_dot_prod(d, d->d.fld_newt_delta_old, d->d.fld_newt_delta_old);
+        if (km_err2 < LIN_SOLVER_EPS*rhs_norm || km_step >= LIN_SOLVER_MAX_STEP) {
+            km_stop = true;
+        }
+        km_step++;
+    }
+    if (km_step > LIN_SOLVER_MAX_STEP) {
+        printf("   lin eq steps = %d\n", km_step);
+    }
+
+}
+
+
+
+void jfnk_step(data_t *d) {
+    bool nm_stop = false;
+    int_t nm_step = 0;
+    real_t fld_old_norm = sqrt(get_dot_prod(d, d->d.fld_old, d->d.fld_old));
+    while (!nm_stop) {
+        krnl_zero_fld<<<BLOCKS, THREADS>>>(*d, d->d.fld_newt_delta);
+        calc_rhs(d);
+        calc_newt_delta(d);
+
+        krnl_axpy<<<BLOCKS, THREADS>>>(d->d.fld_newt_delta, d->d.fld, NEWTON_SOLVER_RELAX);
+        real_t nm_err2 = get_dot_prod(d, d->d.fld_newt_delta, d->d.fld_newt_delta);
+        if (nm_err2 < NEWTON_SOLVER_EPS*fld_old_norm || nm_step >= NEWTON_SOLVER_MAX_STEP) {
+            nm_stop = true;
+        }
+        nm_step++;
+    }
+    if (nm_step > NEWTON_SOLVER_MAX_STEP) {
+        printf("newton iterations = %d\n", nm_step);
+    }
+}
 
 void step(data_t *d)
 {
-    copy_to_old(*d);
-    {   // RK step 1/2
-        rk_step(d);
-        calc_limiter<<<grid, threads>>>(*d);
-    }
-    {   // RK step 2/2
-        rk_step(d);
-        calc_rk2_last_step<<<grid, threads>>>(*d);
-        calc_limiter<<<grid, threads>>>(*d);
-    }
+    copy_to_old(d);
+    jfnk_step(d);
 
     if (d->g.istep % FILE_OUT == 0)
     {
@@ -1748,7 +1589,6 @@ void step(data_t *d)
     if (d->g.istep % LOG_OUT == 0) {
         printf ("step = %d\t\t t = %e\t\t dt = %e\n", d->g.istep, d->g.t, d->g.tau);
     }
-    calc_new_timestep(d);
 }
 
 
@@ -1757,7 +1597,6 @@ int_t main(int_t argc, char* argv[])
 {
 	init(&data);
 	save(&data);
-    calc_new_timestep(&data);
     printf("after dt = %e\n", data.g.tau);
 	while (data.g.t < TMAX)
 	{
@@ -1772,17 +1611,11 @@ int_t main(int_t argc, char* argv[])
 
 
 __global__
-void calc_prim(data_t d)
+void krnl_calc_prim(data_t d)
 {
     CUDA_DEFINE_INDEXES(i, j, idx); 
     CUDA_LOOP(i, j, idx) {
         get_prim(d, i, j, d.d.cells[idx].c[0], d.d.cells[idx].c[1], &(d.d.prim[idx]));
-        // prim_r[idx] =  prim.r;
-        // prim_u[idx] =  prim.u;
-        // prim_v[idx] =  prim.v;
-        // prim_e[idx] =  prim.e;
-        // prim_E[idx] =  prim.E;
-        // prim_p[idx] =  prim.p;
 	}
 }
 
@@ -1791,7 +1624,7 @@ void calc_prim(data_t d)
 __host__
 void get_all_prim(data_t d)
 {
-    calc_prim<<<grid, threads>>>(d);
+    krnl_calc_prim<<<BLOCKS, THREADS>>>(d);
     d.copy_prim_to_host();
     for (int_t i = 0; i < NX; i++) {
         for (int_t j = 0; j < NY; j++) {
@@ -1827,7 +1660,7 @@ void get_all_fld(data_t d)
 
 
 
-/*******************
+/*!*****************
 void save_vtk(data_t d)
 {
 	char fName[50];
